@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.colors import PowerNorm
 
 
 def _select_balanced_indices(defect_types: list[str], max_samples: int) -> list[int]:
@@ -48,6 +49,39 @@ def _to_display_rgb(image: np.ndarray) -> np.ndarray:
     return image
 
 
+def _resolve_heatmap_scale(
+    anomaly_maps: np.ndarray,
+    optimal_threshold: float,
+    pixel_threshold: float | None,
+) -> tuple[float, float]:
+    """Resolve (px_th, vmax) for PowerNorm heatmap display without small-defect saturation."""
+    if anomaly_maps.size == 0:
+        p995 = 0.0
+    else:
+        sample = (
+            anomaly_maps[:, ::4, ::4]
+            if anomaly_maps.ndim == 3
+            and anomaly_maps.shape[1] >= 64
+            and anomaly_maps.shape[2] >= 64
+            else anomaly_maps
+        )
+        finite = sample[np.isfinite(sample)]
+        p995 = float(np.percentile(finite, 99.5)) if finite.size > 0 else 0.0
+
+    px_th = float(pixel_threshold) if pixel_threshold is not None else float(optimal_threshold)
+    if not np.isfinite(px_th) or px_th <= 0.0:
+        opt_f = float(optimal_threshold)
+        if np.isfinite(opt_f) and opt_f > 0.0:
+            px_th = opt_f
+        elif np.isfinite(p995) and p995 > 0.0:
+            px_th = p995
+        else:
+            px_th = 1.0
+
+    vmax = max(min(2.5 * px_th, max(p995, 1.5 * px_th)), 1e-8)
+    return px_th, vmax
+
+
 def save_diagnostic_samples(
     images: np.ndarray,
     masks: np.ndarray,
@@ -58,12 +92,14 @@ def save_diagnostic_samples(
     output_dir: Path,
     optimal_threshold: float,
     max_samples: int = 25,
+    pixel_threshold: float | None = None,
 ) -> list[Path]:
     """Save 4-panel [Original | GT Mask | Recon | Heatmap Overlay] diagnostic images."""
     heatmaps_dir = output_dir / "heatmaps"
     heatmaps_dir.mkdir(parents=True, exist_ok=True)
 
-    vmax = max(2.0 * float(optimal_threshold), 1e-8)
+    px_th, vmax = _resolve_heatmap_scale(anomaly_maps, optimal_threshold, pixel_threshold)
+    norm = PowerNorm(gamma=0.65, vmin=0.0, vmax=vmax, clip=True)
     selected_indices = _select_balanced_indices(defect_types, max_samples)
     saved_paths: list[Path] = []
 
@@ -86,10 +122,21 @@ def save_diagnostic_samples(
         axes[2].imshow(recon)
         axes[2].set_title("Reconstruction")
 
+        amap_disp = np.nan_to_num(amap, nan=0.0, posinf=vmax, neginf=0.0)
         axes[3].imshow(orig)
-        im = axes[3].imshow(amap, cmap="viridis", alpha=0.55, vmin=0.0, vmax=vmax)
-        axes[3].set_title(f"Anomaly Map (score={score:.4f})")
-        fig.colorbar(im, ax=axes[3], fraction=0.046, pad=0.04)
+        im = axes[3].imshow(amap_disp, cmap="viridis", alpha=0.55, norm=norm)
+        above = amap_disp >= px_th
+        if np.any(above) and not np.all(above):
+            axes[3].contour(
+                above.astype(np.float32),
+                levels=[0.5],
+                colors="red",
+                linewidths=1.0,
+            )
+        axes[3].set_title(f"Anomaly Map (score={score:.4f}, px_th={px_th:.4f})")
+        cbar = fig.colorbar(im, ax=axes[3], fraction=0.046, pad=0.04)
+        if 0.0 < px_th <= vmax:
+            cbar.ax.axhline(px_th, color="red", linewidth=1.5)
 
         for ax in axes:
             ax.axis("off")

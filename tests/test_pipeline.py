@@ -2284,3 +2284,74 @@ def test_mvtec_dataset_sanity_check_warns_on_gaps_and_swapped_categories(
     assert sum(v[0] for v in EXPECTED_MVTEC_COUNTS.values()) == 3629
     assert sum(v[1] for v in EXPECTED_MVTEC_COUNTS.values()) == 1725
     assert sum(v[2] for v in EXPECTED_MVTEC_COUNTS.values()) == 1258
+
+
+def test_heatmap_pixel_threshold_wiring_and_edge_cases(tmp_path: Path) -> None:
+    from src.metrics import compute_metrics_with_curves
+    from src.visualization import _resolve_heatmap_scale, save_diagnostic_samples
+
+    # 1. compute_metrics_with_curves exposes finite pixel_optimal_threshold
+    masks = np.zeros((2, 16, 16), dtype=np.uint8)
+    masks[1, 6:10, 6:10] = 1
+    amaps = np.full((2, 16, 16), 0.1, dtype=np.float32)
+    amaps[1, 6:10, 6:10] = 2.0
+    metrics, _ = compute_metrics_with_curves(
+        labels=np.array([0, 1], dtype=np.int32),
+        image_scores=np.array([0.1, 2.0], dtype=np.float32),
+        masks=masks,
+        anomaly_maps=amaps,
+        defect_types=["good", "crack"],
+    )
+    assert "pixel_optimal_threshold" in metrics
+    assert np.isfinite(metrics["pixel_optimal_threshold"])
+    assert metrics["pixel_optimal_threshold"] > 0.1
+
+    # 2. _resolve_heatmap_scale handles small defects, extreme outliers, and degenerate thresholds
+    small_defect = np.zeros((2, 64, 64), dtype=np.float32)
+    small_defect[1, 0:2, 0:2] = 5.0  # < 0.1% of pixels -> p995 == 0.0 < px_th
+    px_th, vmax = _resolve_heatmap_scale(small_defect, optimal_threshold=1.0, pixel_threshold=2.0)
+    assert px_th == pytest.approx(2.0)
+    assert vmax == pytest.approx(3.0)  # 1.5 * px_th
+
+    outlier_map = np.full((2, 64, 64), 20.0, dtype=np.float32)
+    px_th, vmax = _resolve_heatmap_scale(outlier_map, optimal_threshold=1.0, pixel_threshold=2.0)
+    assert px_th == pytest.approx(2.0)
+    assert vmax == pytest.approx(5.0)  # capped at 2.5 * px_th
+
+    zero_map = np.zeros((2, 16, 16), dtype=np.float32)
+    px_th_z, vmax_z = _resolve_heatmap_scale(zero_map, optimal_threshold=0.0, pixel_threshold=0.0)
+    assert px_th_z == pytest.approx(1.0)
+    assert vmax_z == pytest.approx(1.5)
+
+    px_th_nan, vmax_nan = _resolve_heatmap_scale(
+        zero_map, optimal_threshold=0.8, pixel_threshold=float("nan")
+    )
+    assert px_th_nan == pytest.approx(0.8)
+    assert vmax_nan == pytest.approx(1.2)
+
+    # 3. save_diagnostic_samples renders normal, all-zero, all-above, and neg/NaN maps cleanly
+    imgs = np.full((4, 16, 16, 3), 128, dtype=np.uint8)
+    recons = np.full((4, 16, 16, 3), 120, dtype=np.uint8)
+    gt = np.zeros((4, 16, 16), dtype=np.uint8)
+    edge_maps = np.zeros((4, 16, 16), dtype=np.float32)
+    edge_maps[0, 4:8, 4:8] = 2.5  # normal with contour
+    # edge_maps[1] is all-zero
+    edge_maps[2, :, :] = 3.0  # all-above threshold
+    edge_maps[3, 0:4, 0:4] = -0.5  # negative
+    edge_maps[3, 4:8, 4:8] = float("nan")  # NaN
+    edge_maps[3, 8:12, 8:12] = 2.0
+
+    saved = save_diagnostic_samples(
+        images=imgs,
+        masks=gt,
+        reconstructions=recons,
+        anomaly_maps=edge_maps,
+        image_scores=np.array([2.5, 0.0, 3.0, 2.0], dtype=np.float32),
+        defect_types=["good", "good", "crack", "crack"],
+        output_dir=tmp_path,
+        optimal_threshold=1.0,
+        max_samples=4,
+        pixel_threshold=1.5,
+    )
+    assert len(saved) == 4
+    assert all(p.is_file() and p.stat().st_size > 0 for p in saved)

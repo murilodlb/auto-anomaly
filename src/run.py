@@ -442,6 +442,7 @@ def _run_single_category(
             output_dir=output_dir,
             optimal_threshold=float(metrics["optimal_threshold"]),
             max_samples=config.output.max_vis_samples,
+            pixel_threshold=float(metrics["pixel_optimal_threshold"]),
         )
         save_training_and_score_plots(
             epoch_losses=epoch_losses,

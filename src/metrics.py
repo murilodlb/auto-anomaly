@@ -239,7 +239,7 @@ def compute_metrics_with_curves(
     flat_masks = np.asarray(masks, dtype=np.uint8).ravel()
     flat_maps = np.asarray(anomaly_maps, dtype=np.float32).ravel()
     pixel_auroc = _safe_auroc(flat_masks, flat_maps)
-    pixel_ap, pixel_f1_max, _ = _ap_and_max_f1(flat_masks, flat_maps)
+    pixel_ap, pixel_f1_max, pixel_optimal_threshold = _ap_and_max_f1(flat_masks, flat_maps)
 
     defect_arr = np.asarray(defect_types)
     good_mask = defect_arr == "good"
@@ -287,6 +287,7 @@ def compute_metrics_with_curves(
         "pixel_auroc": pixel_auroc,
         "pixel_ap": pixel_ap,
         "pixel_f1_max": pixel_f1_max,
+        "pixel_optimal_threshold": pixel_optimal_threshold,
         "per_defect": per_defect,
     }
     curves = {
