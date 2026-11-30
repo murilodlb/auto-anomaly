@@ -2355,3 +2355,213 @@ def test_heatmap_pixel_threshold_wiring_and_edge_cases(tmp_path: Path) -> None:
     )
     assert len(saved) == 4
     assert all(p.is_file() and p.stat().st_size > 0 for p in saved)
+
+
+def test_memory_unit_2d_addressing_shrinkage_gradients_and_convex_hull() -> None:
+    from src.models.mem_ae import MemoryUnit2d
+
+    torch.manual_seed(0)
+    # 1. Shape & finiteness under float32, bfloat16, and float16
+    unit = MemoryUnit2d(
+        num_slots=16, dim=8, temperature=0.1, shrink_thres=0.05, entropy_weight=0.01
+    )
+    for dt in (torch.float32, torch.bfloat16, torch.float16):
+        z = torch.randn((2, 8, 4, 4), dtype=dt)
+        unit.eval()
+        out = unit(z)
+        assert out.shape == z.shape
+        assert out.dtype == dt
+        assert torch.isfinite(out).all()
+        assert unit.consume_auxiliary_loss() is None
+
+    # 2. Convex-hull projection: bounded prototypes in [0, 1] block extreme OOD query (-100)
+    hull_unit = MemoryUnit2d(
+        num_slots=4, dim=6, temperature=0.1, shrink_thres=0.0025, entropy_weight=0.0
+    )
+    with torch.no_grad():
+        hull_unit.memory.copy_(torch.linspace(0.0, 1.0, 24, dtype=torch.float32).view(4, 6))
+    hull_unit.eval()
+    ood_query = torch.full((1, 6, 3, 3), -100.0, dtype=torch.float32)
+    z_hat_ood = hull_unit(ood_query)
+    assert float(z_hat_ood.min().item()) >= -1e-6
+    assert float(z_hat_ood.max().item()) <= 1.0 + 1e-6
+
+    # 3. Hard shrinkage fallback: shrink_thres=0.99 leaves finite non-zero output
+    fallback_unit = MemoryUnit2d(
+        num_slots=8, dim=4, temperature=0.5, shrink_thres=0.99, entropy_weight=0.0
+    )
+    fallback_unit.eval()
+    z_fb = fallback_unit(torch.randn((1, 4, 2, 2), dtype=torch.float32))
+    assert torch.isfinite(z_fb).all()
+    assert float(z_fb.abs().sum().item()) > 0.0
+
+    # 4. Gradients flow to both z and memory; consume_auxiliary_loss clears itself
+    unit.train()
+    unit.zero_grad(set_to_none=True)
+    z_req = torch.randn((2, 8, 4, 4), dtype=torch.float32, requires_grad=True)
+    z_out = unit(z_req)
+    aux = unit.consume_auxiliary_loss()
+    assert aux is not None
+    assert float(aux.item()) > 0.0
+    assert unit.consume_auxiliary_loss() is None
+    total = z_out.sum() + aux
+    total.backward()
+    assert z_req.grad is not None and float(z_req.grad.abs().sum().item()) > 0.0
+    assert unit.memory.grad is not None and float(unit.memory.grad.abs().sum().item()) > 0.0
+
+
+def test_mem_ae_eval_batch_independence_and_e2e_pipeline(tmp_path: Path) -> None:
+    from src.__main__ import build_parser
+    from src.config import MemAEConfig
+    from src.models.mem_ae import MemAutoencoderModel, MemConvAutoencoder
+    from src.results import export_results_csvs, scan_results
+
+    # 1. Eval batch independence
+    net = MemConvAutoencoder(
+        in_channels=3,
+        base_channels=8,
+        latent_dim=8,
+        num_stages=2,
+        spatial_dropout=0.1,
+        num_slots=16,
+        temperature=0.1,
+        shrink_thres=0.0025,
+        entropy_weight=0.0002,
+    )
+    net.eval()
+    x_batch = torch.rand((3, 3, 16, 16), dtype=torch.float32)
+    with torch.inference_mode():
+        out_full = net(x_batch)
+        out_single = net(x_batch[:1])
+    assert torch.allclose(out_full[:1], out_single, atol=1e-6)
+
+    # 2. End-to-end run_pipeline with model_name="mem_ae"
+    data_root = _create_synthetic_mvtec(tmp_path / "data")
+    out_base = tmp_path / "results"
+    exp_name = "carpet_mem_ae_fullres_l1_s3_c8_z8_ep2"
+    cfg = PipelineConfig(
+        dataset=DatasetConfig(
+            root_dir=data_root,
+            category="carpet",
+            image_size=(64, 64),
+            batch_size=2,
+            num_workers=1,
+        ),
+        extractor_name="raw",
+        model_name="mem_ae",
+        autoencoder=AutoencoderConfig(
+            latent_dim=8,
+            base_channels=8,
+            num_stages=3,
+            loss_type="l1",
+            epochs=2,
+            denoise_prob=0.5,
+            spatial_dropout=0.1,
+            texture_damping=0.0,
+            gaussian_sigma=1.0,
+            guided_filter_radius=0,
+            save_weights=True,
+        ),
+        mem_ae=MemAEConfig(
+            num_slots=16,
+            temperature=0.1,
+            shrink_thres=0.0025,
+            entropy_weight=0.0002,
+        ),
+        output=OutputConfig(
+            base_dir=out_base,
+            experiment_name=exp_name,
+            save_visualizations=False,
+        ),
+        device="cpu",
+    )
+    payload = run_pipeline(cfg)
+    assert "mem_diagnostics" in payload
+    mem_diag = payload["mem_diagnostics"]
+    assert np.isfinite(mem_diag["eval_effective_k"])
+    assert 0.0 < mem_diag["eval_active_slots_ratio"] <= 1.0
+
+    metrics_file = out_base / exp_name / "metrics.json"
+    assert metrics_file.is_file()
+    saved_json = json.loads(metrics_file.read_text(encoding="utf-8"))
+    assert "mem_diagnostics" in saved_json
+    assert saved_json["hyperparams"]["mem_num_slots"] == 16
+
+    # 3. Checkpoint save/load exact state-dict parity (including memory and 64x64 buffers)
+    ckpt_path = out_base / exp_name / "weights" / "model.pt"
+    assert ckpt_path.is_file()
+    loaded_model = MemAutoencoderModel(
+        in_channels=3,
+        config=cfg.autoencoder,
+        mem_config=cfg.mem_ae,
+        device=torch.device("cpu"),
+        batch_size=2,
+    )
+    loaded_model.load(ckpt_path)
+    assert loaded_model.net.normal_mu_map.shape == (1, 1, 64, 64)
+    assert loaded_model.net.normal_std_map.shape == (1, 1, 64, 64)
+    raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert torch.allclose(
+        loaded_model.net.memory_unit.memory,
+        raw_ckpt["state_dict"]["memory_unit.memory"],
+    )
+
+    # 4. results.py scan + CSV export of mem_* columns
+    _, records, _ = scan_results(out_base)
+    assert len(records) == 1
+    rec = records[0]
+    assert rec.model == "mem_ae"
+    assert rec.mem_num_slots == 16
+    assert rec.mem_shrink_thres == pytest.approx(0.0025)
+    assert rec.mem_effective_k == pytest.approx(mem_diag["eval_effective_k"])
+    assert rec.mem_active_slots_ratio == pytest.approx(mem_diag["eval_active_slots_ratio"])
+
+    exp_csv, _ = export_results_csvs(out_base)
+    with exp_csv.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert rows[0]["mem_num_slots"] == "16"
+    assert float(rows[0]["mem_effective_k"]) == pytest.approx(
+        mem_diag["eval_effective_k"], abs=1e-4
+    )
+
+    # 5. CLI & MemAEConfig validation
+    args = build_parser().parse_args(
+        [
+            "--data-dir",
+            str(data_root),
+            "--model",
+            "mem_ae",
+            "--mem-slots",
+            "256",
+            "--mem-temperature",
+            "0.08",
+            "--mem-shrink-thres",
+            "0.005",
+            "--mem-entropy-weight",
+            "0.0005",
+            "--device",
+            "cpu",
+        ]
+    )
+    cfg_cli = PipelineConfig.from_args(**vars(args))
+    cfg_cli.validate()
+    assert cfg_cli.model_name == "mem_ae"
+    assert cfg_cli.mem_ae.num_slots == 256
+    assert cfg_cli.mem_ae.temperature == pytest.approx(0.08)
+    assert cfg_cli.mem_ae.shrink_thres == pytest.approx(0.005)
+    assert cfg_cli.mem_ae.entropy_weight == pytest.approx(0.0005)
+
+    for bad_mem in (
+        MemAEConfig(num_slots=1),
+        MemAEConfig(temperature=0.0),
+        MemAEConfig(shrink_thres=1.0),
+        MemAEConfig(entropy_weight=-0.1),
+    ):
+        with pytest.raises(ValueError):
+            PipelineConfig(
+                dataset=DatasetConfig(root_dir=data_root),
+                model_name="mem_ae",
+                mem_ae=bad_mem,
+                device="cpu",
+            ).validate()

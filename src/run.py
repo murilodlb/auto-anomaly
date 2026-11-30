@@ -219,6 +219,16 @@ def _serialize_hyperparams(config: PipelineConfig) -> dict[str, Any]:
                 "wta_eval_threshold_scale": wta.eval_threshold_scale,
             }
         )
+    if config.model_name == "mem_ae":
+        mem = config.mem_ae
+        payload.update(
+            {
+                "mem_num_slots": mem.num_slots,
+                "mem_temperature": mem.temperature,
+                "mem_shrink_thres": mem.shrink_thres,
+                "mem_entropy_weight": mem.entropy_weight,
+            }
+        )
     if config.extractor_name == "dinov3":
         dv3 = config.extractors.dinov3
         payload.update(
@@ -262,6 +272,14 @@ def _run_single_category(
         if config.model_name == "wta_ae"
         else ""
     )
+    mem_info = (
+        f", mem_slots={config.mem_ae.num_slots}, "
+        f"mem_temp={config.mem_ae.temperature:g}, "
+        f"mem_shrink={config.mem_ae.shrink_thres:g}, "
+        f"mem_entropy_w={config.mem_ae.entropy_weight:g}"
+        if config.model_name == "mem_ae"
+        else ""
+    )
     grad_info = (
         f", grad_weight={ae_cfg.grad_loss_weight:g}" if ae_cfg.loss_type == "l1_grad" else ""
     )
@@ -275,7 +293,7 @@ def _run_single_category(
         f"stages={ae_cfg.num_stages}, base_ch={ae_cfg.base_channels}, "
         f"latent={ae_cfg.latent_dim}, dropout={ae_cfg.spatial_dropout:g}, "
         f"denoise={ae_cfg.denoise_prob:g}, texture_damping={ae_cfg.texture_damping:g}"
-        f"{grad_info}{riad_info}{wta_info}"
+        f"{grad_info}{riad_info}{wta_info}{mem_info}"
     )
 
     extractor = get_extractor(config, device)
@@ -328,6 +346,9 @@ def _run_single_category(
     has_wta = hasattr(model, "net") and hasattr(model.net, "wta")
     if has_wta:
         model.net.wta.reset_density_stats(mode="eval")
+    has_mem = hasattr(model, "net") and hasattr(model.net, "memory_unit")
+    if has_mem:
+        model.net.memory_unit.reset_diagnostics(mode="eval")
 
     t_infer = time.perf_counter()
     score_batches: list[np.ndarray] = []
@@ -371,6 +392,31 @@ def _run_single_category(
                     "sparsity constraint is weak. Consider increasing --wta-eval-scale or "
                     "lowering --wta-lifetime-sparsity."
                 )
+
+    mem_diagnostics: dict[str, float] | None = None
+    if has_mem:
+        mem_stats: dict[str, float] = model.net.memory_unit.get_diagnostics()
+        mem_diagnostics = mem_stats
+        eval_eff_k = mem_stats["eval_effective_k"]
+        eval_used = mem_stats["eval_active_slots_ratio"]
+        eval_ent = mem_stats["eval_avg_entropy"]
+        print(
+            f"[MemAE Test Diagnostics] eval_eff_k={eval_eff_k:.2f} | "
+            f"eval_used_slots={eval_used:.1%} | eval_entropy={eval_ent:.4f}"
+        )
+        if not math.isnan(eval_used) and eval_used < 0.05:
+            print(
+                f"[WARN] MemAE active slot ratio is very low ({eval_used:.1%} < 5.0%); "
+                "possible memory collapse. Consider lowering --mem-shrink-thres or "
+                "--mem-entropy-weight."
+            )
+        if not math.isnan(eval_eff_k) and eval_eff_k > 0.5 * float(config.mem_ae.num_slots):
+            print(
+                f"[WARN] MemAE effective addressing count is high "
+                f"({eval_eff_k:.2f} > {0.5 * config.mem_ae.num_slots:.1f}); "
+                "addressing is flat/unsparse. Consider lowering --mem-temperature or "
+                "raising --mem-shrink-thres."
+            )
 
     image_scores = np.concatenate(score_batches, axis=0)
     anomaly_maps = np.concatenate(map_batches, axis=0)
@@ -416,6 +462,8 @@ def _run_single_category(
     }
     if wta_diagnostics is not None:
         results_payload["wta_diagnostics"] = wta_diagnostics
+    if mem_diagnostics is not None:
+        results_payload["mem_diagnostics"] = mem_diagnostics
 
     metrics_path = output_dir / "metrics.json"
     with metrics_path.open("w", encoding="utf-8") as f:

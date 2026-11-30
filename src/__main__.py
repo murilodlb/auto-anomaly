@@ -292,6 +292,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.8,
         help="Test-time EMA threshold scale factor for wta_ae eval() mode",
     )
+    parser.add_argument(
+        "--mem-slots",
+        type=int,
+        default=512,
+        help="Number of learnable prototype memory slots K for mem_ae",
+    )
+    parser.add_argument(
+        "--mem-temperature",
+        type=float,
+        default=0.1,
+        help="Cosine similarity softmax temperature tau for mem_ae addressing",
+    )
+    parser.add_argument(
+        "--mem-shrink-thres",
+        type=float,
+        default=0.0025,
+        help="Hard shrinkage threshold lambda in [0.0, 1.0) for mem_ae sparse weights",
+    )
+    parser.add_argument(
+        "--mem-entropy-weight",
+        type=float,
+        default=0.0002,
+        help="Auxiliary addressing entropy regularization weight for mem_ae",
+    )
     return parser
 
 

@@ -6,9 +6,10 @@ import torch
 
 from src.config import PipelineConfig
 from src.models.dcae import RawAutoencoderModel
+from src.models.mem_ae import MemAutoencoderModel
 from src.models.wta_ae import WTAAutoencoderModel
 
-MODEL_NAMES = {"dcae", "wta_ae", "autoencoder"}
+MODEL_NAMES = {"dcae", "wta_ae", "mem_ae", "autoencoder"}
 
 
 def get_model(
@@ -32,6 +33,16 @@ def get_model(
             in_channels=in_channels,
             config=config.autoencoder,
             wta_config=config.wta,
+            device=device,
+            batch_size=config.dataset.batch_size,
+            seed=config.seed,
+            use_sigmoid=use_sigmoid,
+        )
+    if config.model_name == "mem_ae":
+        return MemAutoencoderModel(
+            in_channels=in_channels,
+            config=config.autoencoder,
+            mem_config=config.mem_ae,
             device=device,
             batch_size=config.dataset.batch_size,
             seed=config.seed,

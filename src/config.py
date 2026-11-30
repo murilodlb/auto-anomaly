@@ -12,7 +12,7 @@ VALID_LOSS_TYPES = frozenset(
     {"l1", "l2", "smooth_l1", "l1_ssim", "ms_l1_ssim", "l1_grad", "cosine"}
 )
 VALID_EXTRACTORS = frozenset({"raw", "dinov3"})
-VALID_MODELS = frozenset({"dcae", "wta_ae", "autoencoder"})
+VALID_MODELS = frozenset({"dcae", "wta_ae", "mem_ae", "autoencoder"})
 MVTEC_CATEGORIES: tuple[str, ...] = (
     "bottle",
     "cable",
@@ -165,6 +165,16 @@ class WTAConfig:
 
 
 @dataclass(frozen=True)
+class MemAEConfig:
+    """Configuration for the Memory-Augmented Convolutional Autoencoder (MemAE)."""
+
+    num_slots: int = 512
+    temperature: float = 0.1
+    shrink_thres: float = 0.0025
+    entropy_weight: float = 0.0002
+
+
+@dataclass(frozen=True)
 class OutputConfig:
     """Configuration for experiment artifacts, checkpoints, and plots."""
 
@@ -214,6 +224,7 @@ class PipelineConfig:
     extractors: ExtractorsConfig = field(default_factory=ExtractorsConfig)
     autoencoder: AutoencoderConfig = field(default_factory=AutoencoderConfig)
     wta: WTAConfig = field(default_factory=WTAConfig)
+    mem_ae: MemAEConfig = field(default_factory=MemAEConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     pro_integration_limit: float = 0.3
     seed: int = 42
@@ -370,6 +381,18 @@ class PipelineConfig:
                 f"wta.eval_threshold_scale must be >= 0.0, got {wta.eval_threshold_scale}"
             )
 
+        mem = self.mem_ae
+        if mem.num_slots < 2:
+            raise ValueError(f"mem_ae.num_slots must be >= 2, got {mem.num_slots}")
+        if mem.temperature <= 0.0:
+            raise ValueError(f"mem_ae.temperature must be > 0.0, got {mem.temperature}")
+        if not (0.0 <= mem.shrink_thres < 1.0):
+            raise ValueError(
+                f"mem_ae.shrink_thres must be in [0.0, 1.0), got {mem.shrink_thres}"
+            )
+        if mem.entropy_weight < 0.0:
+            raise ValueError(f"mem_ae.entropy_weight must be >= 0.0, got {mem.entropy_weight}")
+
         if not (0.0 < self.pro_integration_limit <= 1.0):
             raise ValueError(
                 f"pro_integration_limit must be in (0.0, 1.0], got {self.pro_integration_limit}"
@@ -484,6 +507,12 @@ class PipelineConfig:
             ema_momentum=float(kwargs.get("wta_ema_momentum", 0.05)),
             eval_threshold_scale=float(kwargs.get("wta_eval_scale", 0.8)),
         )
+        mem_cfg = MemAEConfig(
+            num_slots=int(kwargs.get("mem_slots", 512)),
+            temperature=float(kwargs.get("mem_temperature", 0.1)),
+            shrink_thres=float(kwargs.get("mem_shrink_thres", 0.0025)),
+            entropy_weight=float(kwargs.get("mem_entropy_weight", 0.0002)),
+        )
 
         return cls(
             dataset=dataset_cfg,
@@ -492,6 +521,7 @@ class PipelineConfig:
             extractors=extractors_cfg,
             autoencoder=ae_cfg,
             wta=wta_cfg,
+            mem_ae=mem_cfg,
             output=output_cfg,
             pro_integration_limit=float(kwargs.get("pro_limit", 0.3)),
             seed=int(kwargs.get("seed", 42)),

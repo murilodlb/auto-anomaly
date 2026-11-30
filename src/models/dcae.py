@@ -829,6 +829,10 @@ class RawAutoencoderModel:
         """Optional hook called at the start of each training epoch."""
         _ = epoch
 
+    def _auxiliary_loss(self) -> torch.Tensor | None:
+        """Optional auxiliary regularization loss computed during the latest forward pass."""
+        return None
+
     def _maybe_cache_train_features(
         self,
         train_images: np.ndarray,
@@ -1274,6 +1278,9 @@ class RawAutoencoderModel:
                     with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
                         x_hat = self.net(x_in)  # Shape: (B, C, H_in, W_in)
                         loss = self._loss_fn(x_hat, x)  # Shape: ()
+                    aux_loss = self._auxiliary_loss()
+                    if aux_loss is not None:
+                        loss = loss.float() + aux_loss.float()  # Shape: ()
                     if use_scaler:
                         scale_before = scaler.get_scale()
                         scaler.scale(loss).backward()

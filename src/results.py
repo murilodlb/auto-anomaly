@@ -20,7 +20,7 @@ _NAN = float("nan")
 
 _NAME_HP_PATTERN = re.compile(
     r"^(?P<prefix>.+?)_"
-    r"(?:(?P<model>wta_ae|dcae)_)?"
+    r"(?:(?P<model>wta_ae|mem_ae|dcae)_)?"
     r"(?:(?P<res>fullres|\d+x\d+)_)?"
     r"(?:(?P<extractor>dinov3|raw)_)?"
     r"(?P<loss>ms_l1_ssim|l1_ssim|l1ssim|l1_grad|smooth_l1|cosine|l1|l2)_"
@@ -97,6 +97,10 @@ class ExperimentRecord:
     wta_lifetime_sparsity: float | None
     wta_train_density: float | None
     wta_eval_density: float | None
+    mem_num_slots: int | None
+    mem_shrink_thres: float | None
+    mem_effective_k: float | None
+    mem_active_slots_ratio: float | None
     full_res: bool | None
     use_amp: bool | None
     pro_integration_limit: float
@@ -515,6 +519,9 @@ def _build_record_from_run_dir(
     wta_diag = payload.get("wta_diagnostics", {})
     if not isinstance(wta_diag, dict):
         wta_diag = {}
+    mem_diag = payload.get("mem_diagnostics", {})
+    if not isinstance(mem_diag, dict):
+        mem_diag = {}
 
     rec = ExperimentRecord(
         experiment_name=experiment_name,
@@ -569,6 +576,10 @@ def _build_record_from_run_dir(
         ),
         wta_train_density=_safe_opt_float(wta_diag.get("train_active_density")),
         wta_eval_density=_safe_opt_float(wta_diag.get("eval_active_density")),
+        mem_num_slots=_safe_int(hp.get("mem_num_slots")),
+        mem_shrink_thres=_safe_opt_float(hp.get("mem_shrink_thres")),
+        mem_effective_k=_safe_opt_float(mem_diag.get("eval_effective_k")),
+        mem_active_slots_ratio=_safe_opt_float(mem_diag.get("eval_active_slots_ratio")),
         full_res=_safe_bool(hp.get("full_res")),
         use_amp=_safe_bool(hp.get("use_amp")),
         pro_integration_limit=_safe_float(
@@ -680,6 +691,10 @@ def _build_incomplete_record(inv: FolderInventoryEntry) -> ExperimentRecord:
         wta_lifetime_sparsity=None,
         wta_train_density=None,
         wta_eval_density=None,
+        mem_num_slots=None,
+        mem_shrink_thres=None,
+        mem_effective_k=None,
+        mem_active_slots_ratio=None,
         full_res=_safe_bool(parsed.get("full_res")),
         use_amp=None,
         pro_integration_limit=0.3,
