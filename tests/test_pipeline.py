@@ -2565,3 +2565,68 @@ def test_mem_ae_eval_batch_independence_and_e2e_pipeline(tmp_path: Path) -> None
                 mem_ae=bad_mem,
                 device="cpu",
             ).validate()
+
+
+def test_wta_sparsity_non_divisible_spatial_dims_and_eval_scale_reload(tmp_path: Path) -> None:
+    import math
+
+    torch.manual_seed(0)
+    # 1. Prime, odd, and rectangular full-res bottleneck shapes stay strictly sparse
+    cases = [
+        (31, 31, 2, 0.2),
+        (31, 31, 4, 0.2),
+        (13, 13, 4, 0.2),
+        (7, 7, 4, 0.2),
+        (5, 5, 4, 0.2),
+        (13, 21, 4, 0.2),
+    ]
+    b, ch = 2, 6
+    for h_b, w_b, win, lifetime in cases:
+        wta = WTASparsity2d(num_channels=ch, spatial_window=win, lifetime_sparsity=lifetime)
+        wta.train()
+        z = (torch.rand((b, ch, h_b, w_b), dtype=torch.float32) + 0.1).requires_grad_(True)
+        out = wta(z)
+        assert out.shape == z.shape
+
+        # Pad output with 0 on bottom/right and verify <= 1 winner per win x win block
+        pad_h = (win - (h_b % win)) % win
+        pad_w = (win - (w_b % win)) % win
+        out_pad = torch.nn.functional.pad(out, (0, pad_w, 0, pad_h))
+        blocks = out_pad.unfold(2, win, win).unfold(3, win, win)
+        assert int((blocks > 0.0).sum(dim=(-1, -2)).max().item()) <= 1
+
+        # Exact lifetime winner count per channel: ceil(B * ceil(H_b/win) * ceil(W_b/win) * life)
+        n_slots = b * math.ceil(h_b / win) * math.ceil(w_b / win)
+        expected_k = max(1, math.ceil(n_slots * lifetime))
+        per_channel_nz = (out > 0.0).sum(dim=(0, 2, 3))
+        assert torch.all(per_channel_nz == expected_k)
+
+        out.sum().backward()
+        assert z.grad is not None
+        assert torch.all(z.grad[out.detach() == 0.0] == 0.0)
+
+    # Verify channels_last 4D input works cleanly without stride errors
+    wta_cl = WTASparsity2d(num_channels=ch, spatial_window=4, lifetime_sparsity=0.2)
+    wta_cl.train()
+    z_cl = (torch.rand((2, ch, 13, 13), dtype=torch.float32) + 0.1).contiguous(
+        memory_format=torch.channels_last
+    )
+    out_cl = wta_cl(z_cl)
+    assert out_cl.shape == (2, ch, 13, 13)
+    assert torch.isfinite(out_cl).all()
+
+    # 2. Reloading a wta_ae checkpoint with a different --wta-eval-scale succeeds cleanly
+    ae_cfg = AutoencoderConfig(latent_dim=8, base_channels=8, num_stages=2, loss_type="l1")
+    wta_train = WTAConfig(spatial_window=4, lifetime_sparsity=0.2, eval_threshold_scale=0.8)
+    m_train = WTAAutoencoderModel(
+        in_channels=3, config=ae_cfg, wta_config=wta_train, device=torch.device("cpu")
+    )
+    ckpt = tmp_path / "wta_model.pt"
+    m_train.save(ckpt)
+
+    wta_tuned = WTAConfig(spatial_window=4, lifetime_sparsity=0.2, eval_threshold_scale=0.5)
+    m_reload = WTAAutoencoderModel(
+        in_channels=3, config=ae_cfg, wta_config=wta_tuned, device=torch.device("cpu")
+    )
+    m_reload.load(ckpt)
+    assert m_reload.net.wta.eval_threshold_scale == pytest.approx(0.5)

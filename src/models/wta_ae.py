@@ -98,30 +98,32 @@ class WTASparsity2d(torch.nn.Module):
             "threshold_max": float(self.running_threshold.max().item()),
         }
 
-    def _effective_window(self, h_b: int, w_b: int) -> int:
-        g = math.gcd(h_b, w_b)
-        for d in range(min(self.spatial_window, g), 0, -1):
-            if g % d == 0:
-                return d
-        return 1
-
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         # Shape: z is (B, Z, H_b, W_b), non-negative after ReLU
         b, z_ch, h_b, w_b = z.shape
-        z_f32 = z.float()  # Shape: (B, Z, H_b, W_b) — float32 prevents bfloat16 unpool failures
-        win = self._effective_window(h_b, w_b)
+        # Contiguous NCHW float32 prevents bfloat16/channels_last unpool stride failures
+        z_f32 = z.float().contiguous()  # Shape: (B, Z, H_b, W_b)
+        win = min(self.spatial_window, min(h_b, w_b))
 
         if win > 1:
+            pad_h = (win - (h_b % win)) % win
+            pad_w = (win - (w_b % win)) % win
+            z_pad = (
+                torch.nn.functional.pad(z_f32, (0, pad_w, 0, pad_h))
+                if (pad_h or pad_w)
+                else z_f32
+            )  # Shape: (B, Z, H_pad, W_pad)
             pooled, indices = torch.nn.functional.max_pool2d(
-                z_f32, kernel_size=(win, win), stride=(win, win), return_indices=True
-            )  # Shape: pooled and indices are both (B, Z, H_b // win, W_b // win)
-            z_spatial = torch.nn.functional.max_unpool2d(
+                z_pad, kernel_size=(win, win), stride=(win, win), return_indices=True
+            )  # Shape: pooled and indices are both (B, Z, H_pad // win, W_pad // win)
+            z_unpooled = torch.nn.functional.max_unpool2d(
                 pooled,
                 indices,
                 kernel_size=(win, win),
                 stride=(win, win),
-                output_size=(b, z_ch, h_b, w_b),
-            )  # Shape: (B, Z, H_b, W_b) with <= 1 active winner per (win x win) block
+                output_size=tuple(z_pad.shape),
+            )  # Shape: (B, Z, H_pad, W_pad) with <= 1 active winner per (win x win) block
+            z_spatial = z_unpooled[:, :, :h_b, :w_b]  # Shape: (B, Z, H_b, W_b)
         else:
             pooled = z_f32  # Shape: (B, Z, H_b, W_b)
             z_spatial = z_f32  # Shape: (B, Z, H_b, W_b)
@@ -400,5 +402,4 @@ class WTAAutoencoderModel(RawAutoencoderModel):
             "num_stages": self.config.num_stages,
             "wta_spatial_window": self.wta_config.spatial_window,
             "wta_lifetime_sparsity": self.wta_config.lifetime_sparsity,
-            "wta_eval_threshold_scale": self.wta_config.eval_threshold_scale,
         }

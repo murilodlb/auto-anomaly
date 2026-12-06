@@ -124,15 +124,15 @@ def save_diagnostic_samples(
 
         amap_disp = np.nan_to_num(amap, nan=0.0, posinf=vmax, neginf=0.0)
         axes[3].imshow(orig)
-        im = axes[3].imshow(amap_disp, cmap="viridis", alpha=0.55, norm=norm)
-        above = amap_disp >= px_th
-        if np.any(above) and not np.all(above):
-            axes[3].contour(
-                above.astype(np.float32),
-                levels=[0.5],
-                colors="red",
-                linewidths=1.0,
-            )
+        im = axes[3].imshow(amap_disp, cmap="viridis", alpha=0.45, norm=norm)
+        # above = amap_disp >= px_th
+        # if np.any(above) and not np.all(above):
+        #     axes[3].contour(
+        #         above.astype(np.float32),
+        #         levels=[0.5],
+        #         colors="red",
+        #         linewidths=1.0,
+        #     )
         axes[3].set_title(f"Anomaly Map (score={score:.4f}, px_th={px_th:.4f})")
         cbar = fig.colorbar(im, ax=axes[3], fraction=0.046, pad=0.04)
         if 0.0 < px_th <= vmax:

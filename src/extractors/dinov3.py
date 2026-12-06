@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -144,13 +145,16 @@ class DINOv3Extractor:
 
         model_name = self.extractor_cfg.model_name
         try:
-            from transformers import (  # pyright: ignore[reportMissingImports]
-                AutoImageProcessor,
+            from transformers.image_processing_utils import (  # pyright: ignore[reportMissingImports]
+                BaseImageProcessor,
             )
 
-            processor = AutoImageProcessor.from_pretrained(model_name, use_fast=True)
-        except (ImportError, RuntimeError, OSError, ValueError, AttributeError) as err:
-            logger.warning(f"Failed to load processor for {model_name} ({err}); using ImageNet.")
+            proc_dict, _ = BaseImageProcessor.get_image_processor_dict(model_name)
+            processor = SimpleNamespace(
+                image_mean=proc_dict["image_mean"],
+                image_std=proc_dict["image_std"],
+            )
+        except (ImportError, RuntimeError, OSError, ValueError, KeyError, AttributeError):
             processor = None
 
         model = AutoModel.from_pretrained(model_name)
