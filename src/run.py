@@ -217,6 +217,8 @@ def _serialize_hyperparams(config: PipelineConfig) -> dict[str, Any]:
                 "wta_lifetime_sparsity": wta.lifetime_sparsity,
                 "wta_ema_momentum": wta.ema_momentum,
                 "wta_eval_threshold_scale": wta.eval_threshold_scale,
+                "wta_activation_cap": wta.activation_cap,
+                "wta_decoder_kernel": wta.decoder_kernel,
             }
         )
     if config.model_name == "mem_ae":
@@ -268,7 +270,9 @@ def _run_single_category(
     wta_info = (
         f", wta_window={config.wta.spatial_window}, "
         f"wta_lifetime={config.wta.lifetime_sparsity:g}, "
-        f"wta_eval_scale={config.wta.eval_threshold_scale:g}"
+        f"wta_eval_scale={config.wta.eval_threshold_scale:g}, "
+        f"wta_cap={config.wta.activation_cap:g}, "
+        f"wta_kernel={config.wta.decoder_kernel}"
         if config.model_name == "wta_ae"
         else ""
     )

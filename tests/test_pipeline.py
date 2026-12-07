@@ -2630,3 +2630,110 @@ def test_wta_sparsity_non_divisible_spatial_dims_and_eval_scale_reload(tmp_path:
     )
     m_reload.load(ckpt)
     assert m_reload.net.wta.eval_threshold_scale == pytest.approx(0.5)
+
+
+def test_wta_b1_b2_bounded_activation_and_lean_decoder_bridge() -> None:
+    """Fix B1 clamps pre-WTA activations via Hardtanh; Fix B2 adds Dropout2d + 1x1 bridge."""
+    from src.config import AutoencoderConfig, PipelineConfig, WTAConfig
+    from src.models.wta_ae import WTAConvAutoencoder
+
+    net_default = WTAConvAutoencoder(
+        in_channels=3,
+        base_channels=8,
+        latent_dim=16,
+        num_stages=2,
+        spatial_window=2,
+        spatial_dropout=0.2,
+    )
+    assert any(isinstance(m, torch.nn.Dropout2d) for m in net_default.bottleneck_proj)
+    assert isinstance(net_default.bottleneck_proj[-1], torch.nn.Hardtanh)
+    assert net_default.bottleneck_proj[-1].min_val == 0.0
+    assert net_default.bottleneck_proj[-1].max_val == 2.0
+    dec_conv = net_default.decoder_proj[0]
+    assert isinstance(dec_conv, torch.nn.Conv2d)
+    assert dec_conv.kernel_size == (1, 1)
+
+    net_nodrop = WTAConvAutoencoder(
+        in_channels=3,
+        base_channels=8,
+        latent_dim=16,
+        num_stages=2,
+        spatial_window=2,
+        spatial_dropout=0.0,
+    )
+    assert not any(isinstance(m, torch.nn.Dropout2d) for m in net_nodrop.bottleneck_proj)
+
+    net_nodrop.eval()
+    x = torch.randn(2, 3, 16, 16) * 50.0
+    with torch.no_grad():
+        enc = net_nodrop.encoder_stages(x)
+        pre_wta = net_nodrop.bottleneck_proj(enc)
+    assert float(pre_wta.min().item()) >= 0.0
+    assert float(pre_wta.max().item()) <= 2.0 + 1e-6
+
+    with pytest.raises(ValueError, match="activation_cap"):
+        PipelineConfig(
+            model_name="wta_ae",
+            autoencoder=AutoencoderConfig(num_stages=2),
+            wta=WTAConfig(activation_cap=-0.1),
+        ).validate()
+
+    with pytest.raises(ValueError, match="decoder_kernel"):
+        PipelineConfig(
+            model_name="wta_ae",
+            autoencoder=AutoencoderConfig(num_stages=2),
+            wta=WTAConfig(decoder_kernel=5),
+        ).validate()
+
+
+def test_wta_legacy_3x3_checkpoint_compatibility(tmp_path: Path) -> None:
+    """Legacy checkpoints (missing wta_decoder_kernel) load cleanly with kernel=3, cap=0.0."""
+    from src.config import AutoencoderConfig, WTAConfig
+    from src.models.wta_ae import WTAAutoencoderModel
+
+    ae_cfg = AutoencoderConfig(
+        base_channels=8,
+        latent_dim=16,
+        num_stages=2,
+        spatial_dropout=0.1,
+        epochs=1,
+    )
+    legacy_wta = WTAConfig(
+        spatial_window=2,
+        lifetime_sparsity=0.2,
+        activation_cap=0.0,
+        decoder_kernel=3,
+    )
+    model_legacy = WTAAutoencoderModel(
+        in_channels=3, config=ae_cfg, wta_config=legacy_wta, device=torch.device("cpu")
+    )
+    assert isinstance(model_legacy.net.bottleneck_proj[-1], torch.nn.ReLU)
+    legacy_dec_conv = model_legacy.net.decoder_proj[0]
+    assert isinstance(legacy_dec_conv, torch.nn.Conv2d)
+    assert legacy_dec_conv.kernel_size == (3, 3)
+
+    ckpt_path = tmp_path / "legacy_wta.pt"
+    model_legacy.save(ckpt_path)
+
+    # Simulate an older checkpoint saved before wta_decoder_kernel / wta_activation_cap existed.
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    payload["meta"].pop("wta_decoder_kernel", None)
+    payload["meta"].pop("wta_activation_cap", None)
+    torch.save(payload, ckpt_path)
+
+    default_wta = WTAConfig(spatial_window=2, lifetime_sparsity=0.2)
+    model_default = WTAAutoencoderModel(
+        in_channels=3, config=ae_cfg, wta_config=default_wta, device=torch.device("cpu")
+    )
+    with pytest.raises(ValueError, match="wta_decoder_kernel=3"):
+        model_default.load(ckpt_path)
+
+    model_reload = WTAAutoencoderModel(
+        in_channels=3, config=ae_cfg, wta_config=legacy_wta, device=torch.device("cpu")
+    )
+    model_reload.load(ckpt_path)
+    model_reload.net.eval()
+    with torch.no_grad():
+        out = model_reload.net(torch.rand(1, 3, 16, 16))
+    assert out.shape == (1, 3, 16, 16)
+

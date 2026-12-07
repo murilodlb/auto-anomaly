@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -206,6 +207,9 @@ class WTAConvAutoencoder(torch.nn.Module):
         lifetime_sparsity: float = 0.2,
         ema_momentum: float = 0.05,
         eval_threshold_scale: float = 0.8,
+        spatial_dropout: float = 0.0,
+        activation_cap: float = 2.0,
+        decoder_kernel: int = 1,
         use_sigmoid: bool = True,
         calib_spatial_size: int = 64,
     ) -> None:
@@ -214,11 +218,20 @@ class WTAConvAutoencoder(torch.nn.Module):
             raise ValueError(f"num_stages must be >= 1, got {num_stages}")
         if calib_spatial_size < 1:
             raise ValueError(f"calib_spatial_size must be >= 1, got {calib_spatial_size}")
+        if not 0.0 <= spatial_dropout < 1.0:
+            raise ValueError(f"spatial_dropout must be in [0.0, 1.0), got {spatial_dropout}")
+        if activation_cap < 0.0:
+            raise ValueError(f"activation_cap must be >= 0.0, got {activation_cap}")
+        if decoder_kernel not in (1, 3):
+            raise ValueError(f"decoder_kernel must be 1 or 3, got {decoder_kernel}")
 
         self.in_channels = in_channels
         self.base_channels = base_channels
         self.latent_dim = latent_dim
         self.num_stages = num_stages
+        self.spatial_dropout = spatial_dropout
+        self.activation_cap = activation_cap
+        self.decoder_kernel = decoder_kernel
         self.use_sigmoid = use_sigmoid
         self.calib_spatial_size = calib_spatial_size
 
@@ -254,14 +267,22 @@ class WTAConvAutoencoder(torch.nn.Module):
             ch_in = ch_out  # Next stage input channels: ch_out at H_b = H // 2**num_stages
         self.encoder_stages = torch.nn.Sequential(*enc_layers)
 
-        self.bottleneck_proj = torch.nn.Sequential(
+        bottleneck_layers: list[torch.nn.Module] = [
             # Shape: (B, stage_channels[-1], H_b, W_b) -> (B, latent_dim, H_b, W_b)
             torch.nn.Conv2d(ch_in, latent_dim, kernel_size=3, padding=1, bias=False),
             # Shape: (B, latent_dim, H_b, W_b) — per-image InstanceNorm2d strips stain bias
             torch.nn.InstanceNorm2d(latent_dim, affine=True),
-            # Shape: (B, latent_dim, H_b, W_b) — strictly >= 0 for WTA winner selection
-            torch.nn.ReLU(inplace=True),
-        )
+        ]
+        if spatial_dropout > 0.0:
+            # Shape: (B, latent_dim, H_b, W_b) — Fix B2: channel dropout before WTA competition
+            bottleneck_layers.append(torch.nn.Dropout2d(p=spatial_dropout))
+        if activation_cap > 0.0:
+            # Shape: (B, latent_dim, H_b, W_b) — Fix B1: bounded [0, cap] stops OOD bypass
+            bottleneck_layers.append(torch.nn.Hardtanh(0.0, activation_cap, inplace=True))
+        else:
+            # Shape: (B, latent_dim, H_b, W_b) — legacy unbounded ReLU (>= 0 for WTA)
+            bottleneck_layers.append(torch.nn.ReLU(inplace=True))
+        self.bottleneck_proj = torch.nn.Sequential(*bottleneck_layers)
 
         # Shape: (B, latent_dim, H_b, W_b) -> (B, latent_dim, H_b, W_b) sparse winners
         self.wta = WTASparsity2d(
@@ -272,9 +293,17 @@ class WTAConvAutoencoder(torch.nn.Module):
             eval_threshold_scale=eval_threshold_scale,
         )
 
+        decoder_padding = decoder_kernel // 2
         self.decoder_proj = torch.nn.Sequential(
             # Shape: (B, latent_dim, H_b, W_b) -> (B, stage_channels[-1], H_b, W_b)
-            torch.nn.Conv2d(latent_dim, stage_channels[-1], kernel_size=3, padding=1, bias=False),
+            # Fix B2: lean 1x1 bridge by default (decoder_kernel=1); 3x3 for legacy checkpoints
+            torch.nn.Conv2d(
+                latent_dim,
+                stage_channels[-1],
+                kernel_size=decoder_kernel,
+                padding=decoder_padding,
+                bias=False,
+            ),
             # Shape: (B, stage_channels[-1], H_b, W_b)
             torch.nn.BatchNorm2d(stage_channels[-1]),
             # Shape: (B, stage_channels[-1], H_b, W_b)
@@ -352,6 +381,9 @@ class WTAAutoencoderModel(RawAutoencoderModel):
             lifetime_sparsity=self.wta_config.lifetime_sparsity,
             ema_momentum=self.wta_config.ema_momentum,
             eval_threshold_scale=self.wta_config.eval_threshold_scale,
+            spatial_dropout=self.config.spatial_dropout,
+            activation_cap=self.wta_config.activation_cap,
+            decoder_kernel=self.wta_config.decoder_kernel,
             use_sigmoid=use_sigmoid,
             calib_spatial_size=self.config.calib_spatial_size,
         )
@@ -373,6 +405,8 @@ class WTAAutoencoderModel(RawAutoencoderModel):
             "wta_spatial_window": self.wta_config.spatial_window,
             "wta_lifetime_sparsity": self.wta_config.lifetime_sparsity,
             "wta_eval_threshold_scale": self.wta_config.eval_threshold_scale,
+            "wta_activation_cap": self.wta_config.activation_cap,
+            "wta_decoder_kernel": self.wta_config.decoder_kernel,
         }
 
     def _on_epoch_start(self, epoch: int) -> None:
@@ -403,3 +437,18 @@ class WTAAutoencoderModel(RawAutoencoderModel):
             "wta_spatial_window": self.wta_config.spatial_window,
             "wta_lifetime_sparsity": self.wta_config.lifetime_sparsity,
         }
+
+    def load(self, path: Path) -> None:
+        """Load checkpoint after verifying decoder_kernel (missing meta defaults to legacy 3)."""
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
+        meta = ckpt.get("meta", {}) if isinstance(ckpt, dict) else {}
+        if isinstance(meta, dict) and meta.get("model_type") == "wta_ae":
+            ckpt_kernel = int(meta.get("wta_decoder_kernel", 3))
+            if ckpt_kernel != self.wta_config.decoder_kernel:
+                raise ValueError(
+                    f"Checkpoint expects wta_decoder_kernel={ckpt_kernel} "
+                    f"(legacy checkpoints default to 3), but model is configured with "
+                    f"wta_decoder_kernel={self.wta_config.decoder_kernel}. "
+                    f"Pass --wta-decoder-kernel {ckpt_kernel}."
+                )
+        super().load(path)

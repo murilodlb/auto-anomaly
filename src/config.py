@@ -162,6 +162,8 @@ class WTAConfig:
     lifetime_sparsity: float = 0.2
     ema_momentum: float = 0.05
     eval_threshold_scale: float = 0.8
+    activation_cap: float = 2.0
+    decoder_kernel: int = 1
 
 
 @dataclass(frozen=True)
@@ -380,6 +382,14 @@ class PipelineConfig:
             raise ValueError(
                 f"wta.eval_threshold_scale must be >= 0.0, got {wta.eval_threshold_scale}"
             )
+        if wta.activation_cap < 0.0:
+            raise ValueError(
+                f"wta.activation_cap must be >= 0.0, got {wta.activation_cap}"
+            )
+        if wta.decoder_kernel not in (1, 3):
+            raise ValueError(
+                f"wta.decoder_kernel must be 1 or 3, got {wta.decoder_kernel}"
+            )
 
         mem = self.mem_ae
         if mem.num_slots < 2:
@@ -506,6 +516,8 @@ class PipelineConfig:
             lifetime_sparsity=float(kwargs.get("wta_lifetime_sparsity", 0.2)),
             ema_momentum=float(kwargs.get("wta_ema_momentum", 0.05)),
             eval_threshold_scale=float(kwargs.get("wta_eval_scale", 0.8)),
+            activation_cap=float(kwargs.get("wta_activation_cap", 2.0)),
+            decoder_kernel=int(kwargs.get("wta_decoder_kernel", 1)),
         )
         mem_cfg = MemAEConfig(
             num_slots=int(kwargs.get("mem_slots", 512)),

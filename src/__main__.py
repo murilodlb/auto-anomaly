@@ -293,6 +293,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Test-time EMA threshold scale factor for wta_ae eval() mode",
     )
     parser.add_argument(
+        "--wta-activation-cap",
+        type=float,
+        default=2.0,
+        help="Upper bound for pre-WTA Hardtanh(0, cap); 0.0 uses unbounded ReLU (wta_ae)",
+    )
+    parser.add_argument(
+        "--wta-decoder-kernel",
+        type=int,
+        default=1,
+        choices=[1, 3],
+        help="Kernel size for wta_ae decoder_proj (1=lean 1x1 bridge, 3=legacy 3x3 bridge)",
+    )
+    parser.add_argument(
         "--mem-slots",
         type=int,
         default=512,

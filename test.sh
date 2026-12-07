@@ -87,6 +87,8 @@ RECALIBRATE="${RECALIBRATE:-0}"
 WTA_SPATIAL_WINDOW="${WTA_SPATIAL_WINDOW:-4}"
 WTA_LIFETIME_SPARSITY="${WTA_LIFETIME_SPARSITY:-0.2}"
 WTA_EVAL_SCALE="${WTA_EVAL_SCALE:-0.8}"
+WTA_ACTIVATION_CAP="${WTA_ACTIVATION_CAP:-2.0}"
+WTA_DECODER_KERNEL="${WTA_DECODER_KERNEL:-1}"
 MEM_SLOTS="${MEM_SLOTS:-512}"
 MEM_TEMPERATURE="${MEM_TEMPERATURE:-0.1}"
 MEM_SHRINK_THRES="${MEM_SHRINK_THRES:-0.0025}"
@@ -134,7 +136,7 @@ fi
 
 WTA_SUFFIX=""
 if [[ "${MODEL}" == "wta_ae" ]]; then
-    WTA_SUFFIX="_ww${WTA_SPATIAL_WINDOW}_ws${WTA_LIFETIME_SPARSITY}_we${WTA_EVAL_SCALE}"
+    WTA_SUFFIX="_ww${WTA_SPATIAL_WINDOW}_ws${WTA_LIFETIME_SPARSITY}_we${WTA_EVAL_SCALE}_wc${WTA_ACTIVATION_CAP}_wk${WTA_DECODER_KERNEL}"
 fi
 
 MEM_SUFFIX=""
@@ -234,6 +236,9 @@ echo "  GRAD_LOSS_WEIGHT     : ${GRAD_LOSS_WEIGHT}"
 echo "  RIAD_PATCH_SIZES     : ${RIAD_PATCH_SIZES:-disabled} (masks=${RIAD_NUM_MASKS})"
 echo "  L1_CH_MAX_WEIGHT     : ${L1_CHANNEL_MAX_WEIGHT}"
 echo "  CALIB (S / W / ZSh)  : ${CALIB_SPATIAL_SIZE} / ${CALIB_SPATIAL_WEIGHT} / ${CALIB_Z_SHIFT}"
+if [[ "${MODEL}" == "wta_ae" ]]; then
+    echo "  WTA (Win/Lif/Es/C/K) : ${WTA_SPATIAL_WINDOW} / ${WTA_LIFETIME_SPARSITY} / ${WTA_EVAL_SCALE} / ${WTA_ACTIVATION_CAP} / ${WTA_DECODER_KERNEL}"
+fi
 if [[ "${MODEL}" == "mem_ae" ]]; then
     echo "  MEM (K/Tau/Shr/Ent)  : ${MEM_SLOTS} / ${MEM_TEMPERATURE} / ${MEM_SHRINK_THRES} / ${MEM_ENTROPY_WEIGHT}"
 fi
@@ -272,6 +277,8 @@ echo "[2/2] Launching Experiment: ${EXP_NAME} (Category: ${CATEGORY}, Model: ${M
     --wta-spatial-window "${WTA_SPATIAL_WINDOW}" \
     --wta-lifetime-sparsity "${WTA_LIFETIME_SPARSITY}" \
     --wta-eval-scale "${WTA_EVAL_SCALE}" \
+    --wta-activation-cap "${WTA_ACTIVATION_CAP}" \
+    --wta-decoder-kernel "${WTA_DECODER_KERNEL}" \
     --mem-slots "${MEM_SLOTS}" \
     --mem-temperature "${MEM_TEMPERATURE}" \
     --mem-shrink-thres "${MEM_SHRINK_THRES}" \
