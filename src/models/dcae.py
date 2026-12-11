@@ -381,6 +381,119 @@ def _riad_corrupt_batch(
     return x_noisy  # Shape: (B, C, H, W)
 
 
+def _apply_grid_masking_single(
+    img: torch.Tensor,
+    x_min_t: torch.Tensor,
+    x_max_t: torch.Tensor,
+    val_span_t: torch.Tensor,
+    rng: random.Random,
+    torch_gen: torch.Generator | None,
+) -> None:
+    """Mask 15-25% of 16x16/32x32 grid cells with channel mean + low noise on (C, H, W)."""
+    c, h, w = img.shape
+    cell_size = min(rng.choice((16, 32)), max(4, min(h, w) // 4))
+    n_rows = max(1, (h + cell_size - 1) // cell_size)
+    n_cols = max(1, (w + cell_size - 1) // cell_size)
+    total_cells = n_rows * n_cols
+    num_masked = max(1, min(total_cells, round(total_cells * rng.uniform(0.15, 0.25))))
+    ch_mean = img.mean(dim=(1, 2), keepdim=True)  # Shape: (C, 1, 1)
+    for cell_idx in rng.sample(range(total_cells), k=num_masked):
+        y0 = (cell_idx // n_cols) * cell_size
+        y1 = min(h, y0 + cell_size)
+        x0 = (cell_idx % n_cols) * cell_size
+        x1 = min(w, x0 + cell_size)
+        jitter = (
+            torch.randn(
+                (c, y1 - y0, x1 - x0),
+                device=img.device,
+                dtype=img.dtype,
+                generator=torch_gen,
+            )
+            * (0.05 * val_span_t)
+        )  # Shape: (C, cell_h, cell_w)
+        img[:, y0:y1, x0:x1] = (ch_mean + jitter).clamp(x_min_t, x_max_t)  # Shape: (C, ch, cw)
+
+
+def _compute_patch_defect(
+    img: torch.Tensor,
+    x_batch: torch.Tensor,
+    y0: int,
+    x0: int,
+    ph: int,
+    pw: int,
+    mode: int,
+    streak_mode: int | None,
+    stain_dark: bool | None,
+    val_span_t: torch.Tensor,
+    rng: random.Random,
+    torch_gen: torch.Generator | None,
+    cutpaste_src_i: int | None = None,
+    cutpaste_distinct_offset: bool = False,
+) -> torch.Tensor:
+    """Compute a single (C, ph, pw) corrupted patch for _corrupt_batch or visualization."""
+    c = img.shape[0]
+    b, _, h, w = x_batch.shape
+    device = img.device
+    dtype = img.dtype
+
+    if mode == 0:
+        chosen_streak = rng.randint(0, 2) if streak_mode is None else streak_mode
+        region = img[:, y0 : y0 + ph, x0 : x0 + pw]  # Shape: (C, ph, pw)
+        if chosen_streak == 0:
+            scale = rng.uniform(0.1, 0.4)
+            return region * scale - 0.1 * val_span_t  # Shape: (C, ph, pw)
+        if chosen_streak == 1:
+            delta = rng.uniform(0.25, 0.75) * val_span_t
+            return region + delta  # Shape: (C, ph, pw)
+        jitter = (
+            torch.rand((c, 1, 1), device=device, dtype=dtype, generator=torch_gen) - 0.5
+        ) * (0.8 * val_span_t)  # Shape: (C, 1, 1)
+        return region + jitter  # Shape: (C, ph, pw)
+
+    if mode == 1:
+        src_i = rng.randrange(b) if cutpaste_src_i is None else cutpaste_src_i
+        sy0 = rng.randint(0, max(0, h - ph))
+        sx0 = rng.randint(0, max(0, w - pw))
+        if cutpaste_distinct_offset and b == 1 and (h > ph or w > pw):
+            for _ in range(8):
+                if (sy0, sx0) != (y0, x0):
+                    break
+                sy0 = rng.randint(0, max(0, h - ph))
+                sx0 = rng.randint(0, max(0, w - pw))
+            if (sy0, sx0) == (y0, x0):
+                if h > ph:
+                    sy0 = (y0 + max(1, (h - ph) // 2)) % (h - ph + 1)
+                elif w > pw:
+                    sx0 = (x0 + max(1, (w - pw) // 2)) % (w - pw + 1)
+        return x_batch[src_i, :, sy0 : sy0 + ph, sx0 : sx0 + pw].clone()  # Shape: (C, ph, pw)
+
+    if mode == 2:
+        sigma = rng.uniform(0.15, 0.45) * val_span_t
+        noise = torch.randn(
+            (c, ph, pw), device=device, dtype=dtype, generator=torch_gen
+        )  # Shape: (C, ph, pw)
+        return img[:, y0 : y0 + ph, x0 : x0 + pw] + noise * sigma  # Shape: (C, ph, pw)
+
+    yy = torch.linspace(-1.0, 1.0, steps=ph, device=device, dtype=dtype).view(
+        ph, 1
+    )  # Shape: (ph, 1)
+    xx = torch.linspace(-1.0, 1.0, steps=pw, device=device, dtype=dtype).view(
+        1, pw
+    )  # Shape: (1, pw)
+    sigma_y = rng.uniform(0.35, 0.55)
+    sigma_x = rng.uniform(0.35, 0.55)
+    gauss_2d = torch.exp(-0.5 * ((yy / sigma_y) ** 2 + (xx / sigma_x) ** 2))  # Shape: (ph, pw)
+    dark = (rng.random() < 0.5) if stain_dark is None else stain_dark
+    stain_factor = rng.uniform(0.25, 0.65) if dark else rng.uniform(1.35, 1.75)
+    stain_scale = torch.tensor(
+        [max(0.15, stain_factor * rng.uniform(0.85, 1.15)) for _ in range(c)],
+        device=device,
+        dtype=dtype,
+    ).view(c, 1, 1)  # Shape: (C, 1, 1)
+    mult = 1.0 + (stain_scale - 1.0) * gauss_2d.unsqueeze(0)  # Shape: (C, ph, pw)
+    return img[:, y0 : y0 + ph, x0 : x0 + pw] * mult  # Shape: (C, ph, pw)
+
+
 def _corrupt_batch(
     x: torch.Tensor,
     denoise_prob: float,
@@ -390,17 +503,16 @@ def _corrupt_batch(
     if denoise_prob <= 0.0 or x.numel() == 0:
         return x
 
-    b, c, h, w = x.shape
-    x_noisy = x.clone()
+    b, _, h, w = x.shape
+    x_noisy = x.clone()  # Shape: (B, C, H, W)
     device = x.device
-    dtype = x.dtype
     rng = random.Random(seed)
     torch_gen = torch.Generator(device=device).manual_seed(seed) if seed is not None else None
 
     # Keep dynamic range bounds on-device so CUDA training never stalls on scalar syncs.
-    x_min_t = x.amin()
-    x_max_t = x.amax()
-    val_span_t = (x_max_t - x_min_t).clamp(min=1e-3)
+    x_min_t = x.amin()  # Shape: ()
+    x_max_t = x.amax()  # Shape: ()
+    val_span_t = (x_max_t - x_min_t).clamp(min=1e-3)  # Shape: ()
 
     min_log_ar = math.log(0.15)
     max_log_ar = math.log(6.5)
@@ -409,27 +521,14 @@ def _corrupt_batch(
         if rng.random() >= denoise_prob:
             continue
         if rng.random() < 0.35:
-            cell_size = min(rng.choice((16, 32)), max(4, min(h, w) // 4))
-            n_rows = max(1, (h + cell_size - 1) // cell_size)
-            n_cols = max(1, (w + cell_size - 1) // cell_size)
-            total_cells = n_rows * n_cols
-            num_masked = max(1, min(total_cells, round(total_cells * rng.uniform(0.15, 0.25))))
-            ch_mean = x_noisy[i].mean(dim=(1, 2), keepdim=True)
-            for cell_idx in rng.sample(range(total_cells), k=num_masked):
-                y0 = (cell_idx // n_cols) * cell_size
-                y1 = min(h, y0 + cell_size)
-                x0 = (cell_idx % n_cols) * cell_size
-                x1 = min(w, x0 + cell_size)
-                jitter = (
-                    torch.randn(
-                        (c, y1 - y0, x1 - x0),
-                        device=device,
-                        dtype=dtype,
-                        generator=torch_gen,
-                    )
-                    * (0.05 * val_span_t)
-                )
-                x_noisy[i, :, y0:y1, x0:x1] = (ch_mean + jitter).clamp(x_min_t, x_max_t)
+            _apply_grid_masking_single(
+                x_noisy[i],
+                x_min_t=x_min_t,
+                x_max_t=x_max_t,
+                val_span_t=val_span_t,
+                rng=rng,
+                torch_gen=torch_gen,
+            )
             continue
 
         num_patches = rng.randint(1, 3)
@@ -442,53 +541,124 @@ def _corrupt_batch(
             y0 = rng.randint(0, max(0, h - ph))
             x0 = rng.randint(0, max(0, w - pw))
             mode = rng.randint(0, 3)
-
-            if mode == 0:
-                streak_mode = rng.randint(0, 2)
-                region = x_noisy[i, :, y0 : y0 + ph, x0 : x0 + pw]
-                if streak_mode == 0:
-                    scale = rng.uniform(0.1, 0.4)
-                    patch = region * scale - 0.1 * val_span_t
-                elif streak_mode == 1:
-                    delta = rng.uniform(0.25, 0.75) * val_span_t
-                    patch = region + delta
-                else:
-                    jitter = (
-                        torch.rand((c, 1, 1), device=device, dtype=dtype, generator=torch_gen)
-                        - 0.5
-                    ) * (0.8 * val_span_t)
-                    patch = region + jitter
-            elif mode == 1:
-                src_i = rng.randrange(b)
-                sy0 = rng.randint(0, max(0, h - ph))
-                sx0 = rng.randint(0, max(0, w - pw))
-                patch = x[src_i, :, sy0 : sy0 + ph, sx0 : sx0 + pw].clone()
-            elif mode == 2:
-                sigma = rng.uniform(0.15, 0.45) * val_span_t
-                noise = torch.randn(
-                    (c, ph, pw), device=device, dtype=dtype, generator=torch_gen
-                )
-                patch = x_noisy[i, :, y0 : y0 + ph, x0 : x0 + pw] + noise * sigma
-            else:
-                yy = torch.linspace(-1.0, 1.0, steps=ph, device=device, dtype=dtype).view(ph, 1)
-                xx = torch.linspace(-1.0, 1.0, steps=pw, device=device, dtype=dtype).view(1, pw)
-                sigma_y = rng.uniform(0.35, 0.55)
-                sigma_x = rng.uniform(0.35, 0.55)
-                gauss_2d = torch.exp(-0.5 * ((yy / sigma_y) ** 2 + (xx / sigma_x) ** 2))
-                stain_factor = (
-                    rng.uniform(0.25, 0.65) if rng.random() < 0.5 else rng.uniform(1.35, 1.75)
-                )
-                stain_scale = torch.tensor(
-                    [max(0.15, stain_factor * rng.uniform(0.85, 1.15)) for _ in range(c)],
-                    device=device,
-                    dtype=dtype,
-                ).view(c, 1, 1)
-                mult = 1.0 + (stain_scale - 1.0) * gauss_2d.unsqueeze(0)
-                patch = x_noisy[i, :, y0 : y0 + ph, x0 : x0 + pw] * mult
-
+            patch = _compute_patch_defect(
+                x_noisy[i],
+                x,
+                y0=y0,
+                x0=x0,
+                ph=ph,
+                pw=pw,
+                mode=mode,
+                streak_mode=None,
+                stain_dark=None,
+                val_span_t=val_span_t,
+                rng=rng,
+                torch_gen=torch_gen,
+            )  # Shape: (C, ph, pw)
             x_noisy[i, :, y0 : y0 + ph, x0 : x0 + pw] = patch.clamp(x_min_t, x_max_t)
 
-    return x_noisy
+    return x_noisy  # Shape: (B, C, H, W)
+
+
+def generate_synthetic_defect_examples(
+    x: torch.Tensor,
+    seed: int = 42,
+    riad_patch_sizes: tuple[int, ...] = (),
+    riad_num_masks: int = 4,
+) -> list[tuple[str, torch.Tensor]]:
+    """Generate one isolated synthetic defect per training corruption type on x[:1]."""
+    if x.numel() == 0 or x.shape[0] == 0:
+        return []
+
+    b, _, h, w = x.shape
+    device = x.device
+    dtype = x.dtype
+    examples: list[tuple[str, torch.Tensor]] = []
+
+    with torch.no_grad():
+        if len(riad_patch_sizes) > 0:
+            fill = x[:1].mean(dim=(2, 3), keepdim=True)  # Shape: (1, C, 1, 1)
+            max_k = max(2, min(h, w) // 2)
+            for idx, raw_k in enumerate(riad_patch_sizes):
+                rng = random.Random(seed + 1009 * idx)
+                k = min(raw_k, max_k)
+                dy = rng.randrange(k)
+                dx = rng.randrange(k)
+                masks = _build_riad_disjoint_masks(
+                    h,
+                    w,
+                    patch_size=k,
+                    num_masks=riad_num_masks,
+                    device=device,
+                    shift_hw=(dy, dx),
+                )  # Shape: (M, 1, H, W)
+                m = rng.randrange(riad_num_masks)
+                mask_m = masks[m : m + 1].to(dtype=dtype)  # Shape: (1, 1, H, W)
+                corrupted = x[:1] * (1.0 - mask_m) + fill * mask_m  # Shape: (1, C, H, W)
+                examples.append((f"riad_mask_k{raw_k}", corrupted))
+            return examples
+
+        x_min_t = x.amin()  # Shape: ()
+        x_max_t = x.amax()  # Shape: ()
+        val_span_t = (x_max_t - x_min_t).clamp(min=1e-3)  # Shape: ()
+        min_log_ar = math.log(0.15)
+        max_log_ar = math.log(6.5)
+
+        defect_specs: tuple[tuple[str, int, int | None, bool | None], ...] = (
+            ("grid_masking", -1, None, None),
+            ("dark_streak", 0, 0, None),
+            ("bright_streak", 0, 1, None),
+            ("color_jitter_patch", 0, 2, None),
+            ("cutpaste", 1, None, None),
+            ("gaussian_noise_patch", 2, None, None),
+            ("gaussian_stain_dark", 3, None, True),
+            ("gaussian_stain_bright", 3, None, False),
+        )
+
+        for idx, (defect_name, mode, streak_mode, stain_dark) in enumerate(defect_specs):
+            s_i = seed + 1009 * idx
+            rng = random.Random(s_i)
+            torch_gen = torch.Generator(device=device).manual_seed(s_i)
+            corrupted = x[:1].clone()  # Shape: (1, C, H, W)
+
+            if mode == -1:
+                _apply_grid_masking_single(
+                    corrupted[0],
+                    x_min_t=x_min_t,
+                    x_max_t=x_max_t,
+                    val_span_t=val_span_t,
+                    rng=rng,
+                    torch_gen=torch_gen,
+                )
+            else:
+                target_area = rng.uniform(0.01, 0.16) * float(h * w)
+                aspect = math.exp(rng.uniform(min_log_ar, max_log_ar))
+                ph = min(h, max(2, round(math.sqrt(target_area * aspect))))
+                pw = min(w, max(2, round(math.sqrt(target_area / aspect))))
+                y0 = rng.randint(0, max(0, h - ph))
+                x0 = rng.randint(0, max(0, w - pw))
+                src_i = rng.randrange(1, b) if (mode == 1 and b > 1) else (0 if mode == 1 else None)
+                patch = _compute_patch_defect(
+                    corrupted[0],
+                    x,
+                    y0=y0,
+                    x0=x0,
+                    ph=ph,
+                    pw=pw,
+                    mode=mode,
+                    streak_mode=streak_mode,
+                    stain_dark=stain_dark,
+                    val_span_t=val_span_t,
+                    rng=rng,
+                    torch_gen=torch_gen,
+                    cutpaste_src_i=src_i,
+                    cutpaste_distinct_offset=(mode == 1 and b == 1),
+                )  # Shape: (C, ph, pw)
+                corrupted[0, :, y0 : y0 + ph, x0 : x0 + pw] = patch.clamp(x_min_t, x_max_t)
+
+            examples.append((defect_name, corrupted))
+
+    return examples
 
 
 class ConvAutoencoder(torch.nn.Module):

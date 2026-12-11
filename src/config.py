@@ -202,6 +202,10 @@ class OutputConfig:
     def anomaly_maps_dir(self) -> Path:
         return self.output_dir / "anomaly_maps"
 
+    @property
+    def synthetic_defects_dir(self) -> Path:
+        return self.output_dir / "synthetic_defects"
+
 
 def discover_mvtec_categories(root_dir: Path) -> list[str]:
     """Return sorted valid MVTec AD category names present under root_dir."""

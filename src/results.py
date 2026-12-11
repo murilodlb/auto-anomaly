@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_ARTIFACT_SUBDIRS = frozenset({"heatmaps", "weights", "anomaly_maps"})
+_ARTIFACT_SUBDIRS = frozenset({"heatmaps", "weights", "anomaly_maps", "synthetic_defects"})
 _PLOT_NAMES = ("loss_curve.png", "score_distribution.png", "pro_roc_curves.png")
 _NAN = float("nan")
 
@@ -343,7 +343,11 @@ def inspect_results_folders(results_dir: Path) -> list[FolderInventoryEntry]:
 
     entries: list[FolderInventoryEntry] = []
     for exp_dir in sorted(results_dir.iterdir()):
-        if not exp_dir.is_dir() or exp_dir.name.startswith("."):
+        if (
+            not exp_dir.is_dir()
+            or exp_dir.name.startswith(".")
+            or exp_dir.name in _ARTIFACT_SUBDIRS
+        ):
             continue
 
         top_metrics = (exp_dir / "metrics.json").is_file()

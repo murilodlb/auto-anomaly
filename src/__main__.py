@@ -10,6 +10,7 @@ from src.extractors import EXTRACTOR_NAMES
 from src.models import MODEL_NAMES
 from src.results import summarize_and_export
 from src.run import run_pipeline
+from src.synthetic_preview import preview_synthetic_defects
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -234,6 +235,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect --output-dir contents, print leaderboard, and export comparison CSVs",
     )
     parser.add_argument(
+        "--preview-synthetic-defects",
+        action="store_true",
+        help=(
+            "Generate synthetic defect previews in <output-dir>/synthetic_defects/<category>/ "
+            "without training"
+        ),
+    )
+    parser.add_argument(
+        "--preview-sample-index",
+        type=int,
+        default=0,
+        help="Starting train/good image index for --preview-synthetic-defects",
+    )
+    parser.add_argument(
         "--dinov3-model",
         type=str,
         default="facebook/dinov3-vits16-pretrain-lvd1689m",
@@ -337,6 +352,10 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.summarize_results:
         summarize_and_export(results_dir=Path(args.output_dir))
+        return
+    if args.preview_synthetic_defects:
+        config = PipelineConfig.from_args(**vars(args))
+        preview_synthetic_defects(config, sample_index=args.preview_sample_index)
         return
     config = PipelineConfig.from_args(**vars(args))
     run_pipeline(config)

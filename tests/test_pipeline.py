@@ -49,6 +49,7 @@ from src.models.dcae import (
     _resolve_amp_settings,
     _riad_corrupt_batch,
     _ssim_map,
+    generate_synthetic_defect_examples,
 )
 from src.models.wta_ae import WTAAutoencoderModel, WTAConvAutoencoder, WTASparsity2d
 from src.results import (
@@ -288,6 +289,7 @@ def test_end_to_end_pipeline_and_weight_reload(tmp_path: Path) -> None:
     assert (exp_dir / "pro_roc_curves.png").is_file()
     assert (exp_dir / "weights" / "model.pt").is_file()
     assert len(list((exp_dir / "heatmaps").glob("*.png"))) == 4
+    assert len(list((exp_dir / "synthetic_defects").glob("*.png"))) == 8
 
     tiff_good = exp_dir / "anomaly_maps" / "carpet" / "test" / "good" / "000.tiff"
     tiff_hole = exp_dir / "anomaly_maps" / "carpet" / "test" / "hole" / "000.tiff"
@@ -2736,4 +2738,147 @@ def test_wta_legacy_3x3_checkpoint_compatibility(tmp_path: Path) -> None:
     with torch.no_grad():
         out = model_reload.net(torch.rand(1, 3, 16, 16))
     assert out.shape == (1, 3, 16, 16)
+
+
+def test_synthetic_defects_examples_visualization_and_results_ignore(tmp_path: Path) -> None:
+    """One preview per defect type is generated cleanly and ignored by results scanning."""
+    x = torch.rand(2, 3, 64, 64, dtype=torch.float32) * 0.8 + 0.1
+    examples = generate_synthetic_defect_examples(x, seed=42)
+    expected_names = [
+        "grid_masking",
+        "dark_streak",
+        "bright_streak",
+        "color_jitter_patch",
+        "cutpaste",
+        "gaussian_noise_patch",
+        "gaussian_stain_dark",
+        "gaussian_stain_bright",
+    ]
+    assert [name for name, _ in examples] == expected_names
+    for _name, corrupted in examples:
+        assert corrupted.shape == (1, 3, 64, 64)
+        assert float(corrupted.min().item()) >= float(x.min().item()) - 1e-6
+        assert float(corrupted.max().item()) <= float(x.max().item()) + 1e-6
+        assert float((corrupted - x[:1]).abs().max().item()) > 0.0
+
+    # Single-image CutPaste fallback (B=1) also selects a distinct source offset.
+    single_examples = generate_synthetic_defect_examples(x[:1], seed=42)
+    cutpaste_single = dict(single_examples)["cutpaste"]
+    assert float((cutpaste_single - x[:1]).abs().max().item()) > 0.0
+
+    # RIAD mode generates one example per patch size.
+    riad_examples = generate_synthetic_defect_examples(x, seed=42, riad_patch_sizes=(8, 16))
+    assert [name for name, _ in riad_examples] == ["riad_mask_k8", "riad_mask_k16"]
+    for _name, corrupted in riad_examples:
+        assert corrupted.shape == (1, 3, 64, 64)
+        assert float((corrupted - x[:1]).abs().max().item()) > 0.0
+
+    # Pipeline omits synthetic_defects/ when denoise_prob=0.0; results ignores both paths.
+    data_root = _create_synthetic_mvtec(tmp_path / "mvtec", category="carpet")
+    out_base = tmp_path / "results"
+    cfg_nodenoise = PipelineConfig(
+        dataset=DatasetConfig(root_dir=data_root, image_size=(64, 64), batch_size=2, num_workers=1),
+        autoencoder=AutoencoderConfig(
+            latent_dim=8,
+            base_channels=8,
+            num_stages=2,
+            epochs=1,
+            denoise_prob=0.0,
+        ),
+        output=OutputConfig(
+            base_dir=out_base,
+            experiment_name="no_denoise",
+            max_vis_samples=2,
+        ),
+        device="cpu",
+    )
+    run_pipeline(cfg_nodenoise)
+    exp_dir = out_base / "no_denoise"
+    assert not (exp_dir / "synthetic_defects").exists()
+
+    # Add nested and top-level synthetic_defects/ folders; inspect_results_folders must ignore both.
+    nested_synth = exp_dir / "synthetic_defects"
+    nested_synth.mkdir()
+    (nested_synth / "01_grid_masking.png").write_bytes(b"png")
+    top_synth = out_base / "synthetic_defects"
+    top_synth.mkdir()
+    (top_synth / "01_grid_masking.png").write_bytes(b"png")
+
+    inv = inspect_results_folders(out_base)
+    names = [entry.folder_name for entry in inv]
+    assert "synthetic_defects" not in names
+    assert names == ["no_denoise"]
+    assert inv[0].num_heatmaps == 2
+
+
+def test_cli_preview_synthetic_defects_single_and_all(tmp_path: Path) -> None:
+    """CLI --preview-synthetic-defects exports previews cleanly without training."""
+    from src.__main__ import main as cli_main
+
+    data_root = tmp_path / "mvtec"
+    _create_synthetic_mvtec(data_root, category="bottle")
+    _create_synthetic_mvtec(data_root, category="carpet")
+
+    out_single = tmp_path / "results_single"
+    cli_main(
+        [
+            "--data-dir",
+            str(data_root),
+            "--category",
+            "bottle",
+            "--output-dir",
+            str(out_single),
+            "--image-size",
+            "64",
+            "64",
+            "--device",
+            "cpu",
+            "--preview-synthetic-defects",
+        ]
+    )
+    bottle_dir = out_single / "synthetic_defects" / "bottle"
+    expected_pngs = [
+        "01_grid_masking.png",
+        "02_dark_streak.png",
+        "03_bright_streak.png",
+        "04_color_jitter_patch.png",
+        "05_cutpaste.png",
+        "06_gaussian_noise_patch.png",
+        "07_gaussian_stain_dark.png",
+        "08_gaussian_stain_bright.png",
+    ]
+    assert sorted(p.name for p in bottle_dir.glob("*.png")) == expected_pngs
+    assert not (bottle_dir / "metrics.json").exists()
+    assert inspect_results_folders(out_single) == []
+
+    out_all_riad = tmp_path / "results_all_riad"
+    cli_main(
+        [
+            "--data-dir",
+            str(data_root),
+            "--category",
+            "all",
+            "--output-dir",
+            str(out_all_riad),
+            "--image-size",
+            "64",
+            "64",
+            "--device",
+            "cpu",
+            "--riad-patch-sizes",
+            "8",
+            "16",
+            "--preview-sample-index",
+            "1",
+            "--preview-synthetic-defects",
+        ]
+    )
+    for cat in ("bottle", "carpet"):
+        cat_dir = out_all_riad / "synthetic_defects" / cat
+        assert sorted(p.name for p in cat_dir.glob("*.png")) == [
+            "01_riad_mask_k8.png",
+            "02_riad_mask_k16.png",
+        ]
+
+
 

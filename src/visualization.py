@@ -149,6 +149,47 @@ def save_diagnostic_samples(
     return saved_paths
 
 
+def save_synthetic_defect_samples(
+    original: np.ndarray,
+    defect_samples: list[tuple[str, np.ndarray, np.ndarray]],
+    output_dir: Path,
+    subdir: str | None = "synthetic_defects",
+) -> list[Path]:
+    """Save 3-panel [Original | Synthetic Defect | Abs Diff] previews under output_dir."""
+    if not defect_samples:
+        return []
+
+    synth_dir = output_dir / subdir if subdir else output_dir
+    synth_dir.mkdir(parents=True, exist_ok=True)
+    orig_rgb = _to_display_rgb(original)
+    saved_paths: list[Path] = []
+
+    for idx, (defect_name, corrupted, diff_map) in enumerate(defect_samples, start=1):
+        fig, axes = plt.subplots(1, 3, figsize=(12.5, 4.2), constrained_layout=True)
+
+        axes[0].imshow(orig_rgb)
+        axes[0].set_title("Original Training Sample")
+
+        axes[1].imshow(_to_display_rgb(corrupted))
+        axes[1].set_title(f"Synthetic: {defect_name}")
+
+        diff_disp = np.nan_to_num(diff_map, nan=0.0, posinf=0.0, neginf=0.0)
+        vmax = max(float(diff_disp.max()) if diff_disp.size > 0 else 0.0, 1e-6)
+        im = axes[2].imshow(diff_disp, cmap="inferno", vmin=0.0, vmax=vmax)
+        axes[2].set_title("|Corrupted - Original|")
+        fig.colorbar(im, ax=axes[2], fraction=0.046, pad=0.04)
+
+        for ax in axes:
+            ax.axis("off")
+
+        out_path = synth_dir / f"{idx:02d}_{defect_name}.png"
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        saved_paths.append(out_path)
+
+    return saved_paths
+
+
 def save_training_and_score_plots(
     epoch_losses: list[float],
     labels: np.ndarray,

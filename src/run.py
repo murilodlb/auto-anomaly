@@ -26,10 +26,12 @@ from src.dataset import MVTecSplit, iter_batches, load_mvtec_category
 from src.extractors import get_extractor
 from src.metrics import compute_metrics_with_curves
 from src.models import get_model
+from src.models.dcae import generate_synthetic_defect_examples
 from src.results import export_results_csvs
 from src.visualization import (
     save_diagnostic_samples,
     save_pro_and_roc_plots,
+    save_synthetic_defect_samples,
     save_training_and_score_plots,
 )
 
@@ -514,12 +516,65 @@ def _run_single_category(
             pro_integration_limit=config.pro_integration_limit,
             output_dir=output_dir,
         )
+        _export_synthetic_defect_samples(
+            train_images=train_split.images,
+            extractor=extractor,
+            config=config,
+            output_dir=output_dir,
+        )
 
     if refresh_results_csv:
         exp_csv, _ = export_results_csvs(config.output.base_dir)
         print(f"Updated experiment comparison CSV: {exp_csv}")
 
     return results_payload
+
+
+def _export_synthetic_defect_samples(
+    train_images: np.ndarray,
+    extractor: Any,
+    config: PipelineConfig,
+    output_dir: Path,
+) -> list[Path]:
+    """Export one preview image per training-time synthetic defect into synthetic_defects/."""
+    if config.autoencoder.denoise_prob <= 0.0 or len(train_images) == 0:
+        return []
+
+    with torch.no_grad():
+        sample_np = train_images[: min(4, len(train_images))]
+        sample_x = extractor.extract_batch(sample_np)  # Shape: (B_s, C, H_in, W_in)
+        examples = generate_synthetic_defect_examples(
+            sample_x,
+            seed=config.seed,
+            riad_patch_sizes=config.autoencoder.riad_patch_sizes,
+            riad_num_masks=config.autoencoder.riad_num_masks,
+        )
+        if not examples:
+            return []
+
+        orig_ref = sample_x[:1]  # Shape: (1, C, H_in, W_in)
+        orig_u8 = extractor.to_uint8_images(orig_ref)[0]
+        target_hw = (int(orig_u8.shape[0]), int(orig_u8.shape[1]))
+        vis_samples: list[tuple[str, np.ndarray, np.ndarray]] = []
+        for defect_name, x_corrupt in examples:
+            corrupt_u8 = extractor.to_uint8_images(x_corrupt)[0]
+            diff_t = (x_corrupt.float() - orig_ref.float()).abs().mean(
+                dim=1, keepdim=True
+            )  # Shape: (1, 1, H_in, W_in)
+            if diff_t.shape[-2:] != target_hw:
+                diff_t = torch.nn.functional.interpolate(
+                    diff_t,
+                    size=target_hw,
+                    mode="nearest",
+                )  # Shape: (1, 1, H_out, W_out)
+            diff_np = diff_t[0, 0].cpu().numpy()
+            vis_samples.append((defect_name, corrupt_u8, diff_np))
+
+    return save_synthetic_defect_samples(
+        original=orig_u8,
+        defect_samples=vis_samples,
+        output_dir=output_dir,
+    )
 
 
 _MVTEC_TEXTURE_CATEGORIES = frozenset({"carpet", "grid", "leather", "tile", "wood"})
