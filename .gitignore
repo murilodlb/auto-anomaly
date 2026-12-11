@@ -25,6 +25,4 @@ data/screw/
 data/grid/
 prompt.txt
 .env
-!README.md
-*.md
 logs/*
