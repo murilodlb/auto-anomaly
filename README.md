@@ -1,6 +1,6 @@
 # Detecção de Anomalias em Imagens com Autoencoders Convolucionais (WTA-AE)
 
-Projeto e estudo experimental sobre detecção e localização não supervisionada de anomalias industriais operando **exclusivamente sobre pixels brutos em alta resolução nativa** (até $1024 \times 1024$ pixels) nas 15 categorias do conjunto **MVTec AD**, utilizando ***Winner-Take-All Autoencoders* (WTA-AE)** treinados do zero em PyTorch — sem dependência de *backbones* pré-treinados em bases externas. O relatório completo detalhando toda a pesquisa está disnponível em `auto-anomaly.pdf` na raiz do repositório.
+Projeto e estudo experimental sobre detecção e localização não supervisionada de anomalias industriais operando **exclusivamente sobre pixels brutos em alta resolução nativa** (até $1024 \times 1024$ pixels) nas 15 categorias do conjunto **MVTec AD**, utilizando ***Winner-Take-All Autoencoders* (WTA-AE)** treinados do zero em PyTorch, sem dependência de *backbones* pré-treinados em bases externas. O relatório completo detalhando toda a pesquisa está disponível em `auto-anomaly.pdf` na raiz do repositório.
 
 ### Destaques Quantitativos (MVTec AD, 15 categorias, sem pesos pré-treinados)
 
