@@ -53,7 +53,7 @@ Para preservar defeitos finos (microfissuras, riscos superficiais e fios rompido
 
 ---
 
-## 2. Arquitetura WTA-AE e Pipeline de Inferência
+## 2. Arquitetura WTA-AE
 
 ![Arquitetura da rede WTA-AE em profundidade S=6](img/architecture.png)
 
@@ -132,7 +132,6 @@ Combinando a competição WTA com a profundidade ótima **$S=6$**, obtém-se o d
 | | $\mathcal{L}_1 + \text{SSIM}$ ($\alpha_{\text{eval}}=0{,}85$) | 0,7618 | 0,8368 | 0,8651 | 0,4439 | 0,7742 | 0,7556 |
 | | $\mathcal{L}_2$ ($\alpha_{\text{eval}}=0{,}85$) | 0,6668 | 0,8134 | 0,8300 | 0,2788 | 0,7529 | 0,6238 |
 
-> ¹ *Nota:* A linha `(14 cats)` reporta a média sem `zipper` (pendente na consolidação do relatório; com `zipper` concluída posteriormente em `0,5883` de AU-PRO, a média das 15 categorias é `0,6838`).
 
 **Achados adicionais das ablações:**
 - **Esparsidade clássica ($k_L=0{,}05$) colapsa em $1024 \times 1024$** (`0,6906` AU-PRO), enquanto o ponto intermediário $k_L=0{,}25$ em $S=6$ ($\tau_{\text{tex}}=0$) atinge `0,8228` de AU-PRO (`0,8692` ImgROC) e $k_L \in [0{,}40, 0{,}50]$ com $\tau_{\text{tex}}=2{,}0$ alcança o ótimo global.
